@@ -3,7 +3,20 @@ package objfile
 
 import (
 	"fmt"
+	"strings"
 )
+
+// runtimeMajorMinor accepts release, prerelease and internal toolchain versions.
+func runtimeMajorMinor(version string) string {
+	if i := strings.Index(version, "go1."); i >= 0 {
+		version = version[i+2:]
+	}
+	var major, minor int
+	if n, _ := fmt.Sscanf(version, "%d.%d", &major, &minor); n == 2 {
+		return fmt.Sprintf("%d.%d", major, minor)
+	}
+	return version
+}
 
 // FieldName represents the name of a field in binary structures
 type FieldName uint8
@@ -37,6 +50,9 @@ const (
 	// FuncTab fields
 	FieldEntryoffset // 22
 	FieldFuncoffset  // 23
+	FieldTypeDescriptorLen
+	FieldITabOffset
+	FieldITabSize
 )
 
 // String representation for debugging/logging
@@ -184,14 +200,17 @@ func getFieldOffsetFromList(fields []FieldInfo, fieldName FieldName, is64bit boo
 // getModuleDataLayout returns the layout for a given Go version
 // Multiple versions may share the same layout.
 // Note: Versions like "1.21" and "1.22" are "fake" layout versions.
-// Go stopped bumping the pclntab magic byte after 1.20, so 1.20-1.26 all share the same layoutVersion ("1.20").
+// Go stopped bumping the pclntab magic byte after 1.20, so 1.20-1.28 all share the same layoutVersion ("1.20").
 // However, the internal moduledata struct continued to change (e.g., offsets shifted in 1.22).
 // We use the runtimeVersion (extracted from buildinfo) to map to these fake layout versions
 // so we can correctly parse the shifted fields.
 func getModuleDataLayout(runtimeVersion string) *ModuleDataLayout {
+	runtimeVersion = runtimeMajorMinor(runtimeVersion)
 	// Map version to layout name (many versions share layouts)
 	layoutName := runtimeVersion
 	switch runtimeVersion {
+	case "1.28", "1.27":
+		layoutName = "1.27"
 	case "1.26":
 		layoutName = "1.22"
 	case "1.25", "1.24", "1.23", "1.22", "1.21":
@@ -225,13 +244,14 @@ func getModuleDataLayout(runtimeVersion string) *ModuleDataLayout {
 // for an older binary (e.g., 1.17), which would cause subsequent function parsing to fail even if the
 // moduledata itself happens to parse successfully.
 func IsValidLayoutForRuntime(layoutVersion, runtimeVersion string) bool {
+	runtimeVersion = runtimeMajorMinor(runtimeVersion)
 	if runtimeVersion == "unknown" || layoutVersion == "unknown" {
 		return true
 	}
 
 	expectedLayout := runtimeVersion
 	switch runtimeVersion {
-	case "1.26", "1.25", "1.24", "1.23", "1.22", "1.21":
+	case "1.28", "1.27", "1.26", "1.25", "1.24", "1.23", "1.22", "1.21":
 		expectedLayout = "1.20" // pclntab magic 1.20 is used for 1.20+
 	case "1.20":
 		expectedLayout = "1.20"
@@ -279,6 +299,20 @@ var functabLayoutLegacy = &StructLayout{
 // moduleDataLayouts defines field layouts for different Go versions
 // Only fields that GoReSym actually uses are included
 var moduleDataLayouts = map[string]*ModuleDataLayout{
+	"1.27": {
+		Version: "1.27",
+		Fields: []FieldInfo{
+			{Name: FieldFtab, Offset64: 128, Offset32: 64, Type: FieldTypeSlice},
+			{Name: FieldMinpc, Offset64: 160, Offset32: 80, Type: FieldTypePvoid},
+			{Name: FieldText, Offset64: 176, Offset32: 88, Type: FieldTypePvoid},
+			{Name: FieldTypes, Offset64: 296, Offset32: 148, Type: FieldTypePvoid},
+			{Name: FieldTypeDescriptorLen, Offset64: 304, Offset32: 152, Type: FieldTypePvoid},
+			{Name: FieldEtypes, Offset64: 312, Offset32: 156, Type: FieldTypePvoid},
+			{Name: FieldITabOffset, Offset64: 320, Offset32: 160, Type: FieldTypePvoid},
+			{Name: FieldITabSize, Offset64: 328, Offset32: 164, Type: FieldTypePvoid},
+			{Name: FieldTextsectmap, Offset64: 360, Offset32: 180, Type: FieldTypeSlice},
+		},
+	},
 	"1.22": {
 		Version: "1.22",
 		Fields: []FieldInfo{
@@ -438,14 +472,17 @@ func readSlice(data []byte, offset int, is64bit bool, littleendian bool) (sliceD
 // ModuleDataIntermediate holds all fields parsed from moduledata
 // Used internally by generic parser before validation
 type ModuleDataIntermediate struct {
-	Ftab        GoSlice64
-	Minpc       uint64
-	Text        uint64
-	Types       uint64
-	Etypes      uint64
-	Textsectmap GoSlice64
-	Typelinks   GoSlice64
-	Itablinks   GoSlice64
+	Ftab              GoSlice64
+	Minpc             uint64
+	Text              uint64
+	Types             uint64
+	Etypes            uint64
+	Textsectmap       GoSlice64
+	Typelinks         GoSlice64
+	Itablinks         GoSlice64
+	TypeDescriptorLen uint64
+	ITabOffset        uint64
+	ITabSize          uint64
 }
 
 // parseModuleDataGeneric parses moduledata from raw bytes using layout tables
@@ -502,6 +539,12 @@ func parseModuleDataGeneric(rawData []byte, runtimeVersion string, layoutVersion
 		case FieldItablinks:
 			data, len := readSlice(rawData, offset, is64bit, littleendian)
 			md.Itablinks = GoSlice64{Data: pvoid64(data), Len: len}
+		case FieldTypeDescriptorLen:
+			md.TypeDescriptorLen = readPointer(rawData, offset, is64bit, littleendian)
+		case FieldITabOffset:
+			md.ITabOffset = readPointer(rawData, offset, is64bit, littleendian)
+		case FieldITabSize:
+			md.ITabSize = readPointer(rawData, offset, is64bit, littleendian)
 		}
 	}
 
@@ -576,12 +619,15 @@ func (e *Entry) validateAndConvertModuleData(
 
 	// Validation passed, create final ModuleData struct
 	result := &ModuleData{
-		VA:        moduleDataVA,
-		TextVA:    md.Text,
-		Types:     md.Types,
-		ETypes:    md.Etypes,
-		Typelinks: md.Typelinks,
-		ITablinks: md.Itablinks,
+		VA:                moduleDataVA,
+		TextVA:            md.Text,
+		Types:             md.Types,
+		ETypes:            md.Etypes,
+		Typelinks:         md.Typelinks,
+		ITablinks:         md.Itablinks,
+		TypeDescriptorLen: md.TypeDescriptorLen,
+		ITabOffset:        md.ITabOffset,
+		ITabSize:          md.ITabSize,
 	}
 
 	return result, ignorelist, nil
@@ -766,6 +812,7 @@ type RtypeIntermediate struct {
 
 // getRtypeLayout returns the layout for a given Go runtime version
 func getRtypeLayout(runtimeVersion string) *RtypeLayout {
+	runtimeVersion = runtimeMajorMinor(runtimeVersion)
 	rTypeLayout := ""
 
 	switch runtimeVersion {
@@ -777,7 +824,7 @@ func getRtypeLayout(runtimeVersion string) *RtypeLayout {
 		rTypeLayout = "1.7"
 	case "1.14", "1.15", "1.16", "1.17", "1.18", "1.19":
 		rTypeLayout = "1.14"
-	case "1.20", "1.21", "1.22", "1.23", "1.24", "1.25", "1.26":
+	case "1.20", "1.21", "1.22", "1.23", "1.24", "1.25", "1.26", "1.27", "1.28":
 		rTypeLayout = "1.20"
 	default:
 		return nil

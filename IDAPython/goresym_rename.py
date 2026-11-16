@@ -2,6 +2,7 @@
 import atexit
 import json
 import os
+from datetime import datetime
 CLI_AVAILABLE = True
 try:
     import idapro
@@ -13,6 +14,66 @@ import ida_funcs
 import ida_name
 import ida_typeinf
 import ida_kernwin
+
+
+class ImportCancelled(Exception):
+    pass
+
+
+class IDAStatusHandler:
+    """Match the staged, cancellable wait window used by the IL2CPP script."""
+
+    def __init__(self, headless=False):
+        self.headless = headless
+        self.step = "Initializing"
+        self.max_items = self.current_items = 0
+        self.start_time = self.step_start_time = datetime.now()
+        self.last_updated_time = datetime.min
+
+    def initialize(self):
+        if not self.headless:
+            ida_kernwin.show_wait_box("Processing GoReSym metadata")
+
+    def update(self):
+        if not self.headless and ida_kernwin.user_cancelled():
+            raise ImportCancelled()
+        now = datetime.now()
+        if (now - self.last_updated_time).total_seconds() < 0.5:
+            return
+        self.last_updated_time = now
+        percent = 100 * self.current_items / self.max_items if self.max_items else 0
+        message = (
+            "Running GoReSym script.\n"
+            f"Current Step: {self.step}\n"
+            f"Progress: {self.current_items}/{self.max_items} ({percent:.1f}%)\n"
+            f"Elapsed: {now - self.step_start_time} ({now - self.start_time})"
+        )
+        if not self.headless:
+            ida_kernwin.replace_wait_box(message)
+
+    def update_step(self, step, max_items=0):
+        print(step)
+        self.step, self.max_items, self.current_items = step, max_items, 0
+        self.step_start_time = datetime.now()
+        self.last_updated_time = datetime.min
+        self.update()
+
+    def update_progress(self):
+        self.current_items += 1
+        if self.current_items == self.max_items:
+            self.last_updated_time = datetime.min
+        self.update()
+
+    def items(self, step, items):
+        self.update_step(step, len(items))
+        for item in items:
+            self.update()
+            yield item
+            self.update_progress()
+
+    def shutdown(self):
+        if not self.headless:
+            ida_kernwin.hide_wait_box()
 
 
 def iterable(obj):
@@ -99,74 +160,64 @@ def forward_declare_structs(types):
             ida_typeinf.idc_parse_types(f"struct {typ['CStr']};", ida_typeinf.HTI_PAKDEF | ida_typeinf.HTI_DCL)
 
 
-def main(json_file):
-    with open(json_file, "r", encoding="utf-8") as rp:
-        buf = rp.read()
-
-    hints = json.loads(buf)
-
-    if iterable(hints["UserFunctions"]):
-        for func in hints["UserFunctions"]:
-            ida_bytes.del_items(func["Start"])
-            ida_funcs.add_func(func["Start"])
-            print("Renaming %s to %s" % (hex(func["Start"]), func["FullName"]))
-            idaapi.add_func(func["Start"], func["End"])
-            idaapi.set_name(func["Start"], func["FullName"], idaapi.SN_NOWARN | idaapi.SN_NOCHECK | ida_name.SN_FORCE)
-
-    if iterable(hints["StdFunctions"]):
-        for func in hints["StdFunctions"]:
-            print("Renaming %s to %s" % (hex(func["Start"]), func["FullName"]))
+def apply_hints(hints, status):
+    for key, label in (("UserFunctions", "Processing user functions"),
+                       ("StdFunctions", "Processing standard functions")):
+        for func in status.items(label, hints.get(key) or []):
             ida_bytes.del_items(func["Start"])
             ida_funcs.add_func(func["Start"])
             idaapi.add_func(func["Start"], func["End"])
-            idaapi.set_name(func["Start"], func["FullName"], idaapi.SN_NOWARN | idaapi.SN_NOCHECK | ida_name.SN_FORCE)
+            idaapi.set_name(func["Start"], func["FullName"],
+                            idaapi.SN_NOWARN | idaapi.SN_NOCHECK | ida_name.SN_FORCE)
 
-    if iterable(hints["Types"]):
+    types = hints.get("Types") or []
+    if types:
+        status.update_step("Importing primitive types")
         import_primitives()
-
-        # we must do this to prevent IDA from creating an invalid struct of type int when we import things like typedef <class>* <newname>.
-        # it would have made typedef struct <class> int; without a forward declaration. That would then break importing the class later with redefinition error.
-        forward_declare_structs(hints["Types"])
-
-        for typ in hints["Types"][::-1]:
+        # Forward declarations prevent IDA from creating invalid struct typedefs.
+        for typ in status.items("Forward declaring structures", types):
+            if typ["Kind"] == "Struct":
+                ida_typeinf.idc_parse_types(f"struct {typ['CStr']};",
+                                           ida_typeinf.HTI_PAKDEF | ida_typeinf.HTI_DCL)
+        for typ in status.items("Importing reconstructed types", types[::-1]):
             if typ.get("CReconstructed"):
-                errors = ida_typeinf.idc_parse_types(typ["CReconstructed"] + ";", ida_typeinf.HTI_PAKDEF | ida_typeinf.HTI_DCL)
+                errors = ida_typeinf.idc_parse_types(typ["CReconstructed"] + ";",
+                                                    ida_typeinf.HTI_PAKDEF | ida_typeinf.HTI_DCL)
                 if errors > 0:
                     print(typ["CReconstructed"], "failed to import")
 
-        # just for precation
-        # resync_local_types()
-
-        for typ in hints["Types"]:
-            print("Renaming %s to %s" % (hex(typ["VA"]), typ["Str"]))
-            idaapi.set_name(typ["VA"], typ["Str"], idaapi.SN_NOWARN | idaapi.SN_NOCHECK | ida_name.SN_FORCE)
-
-            # IDA often thinks these are string pointers, lets undefine that, then set the type correctly
+    abi_typ = get_type_by_name("abi_Type") if types or hints.get("Interfaces") else None
+    for key, label in (("Types", "Applying type symbols"),
+                       ("Interfaces", "Applying interface symbols")):
+        for typ in status.items(label, hints.get(key) or []):
+            idaapi.set_name(typ["VA"], typ["Str"],
+                            idaapi.SN_NOWARN | idaapi.SN_NOCHECK | ida_name.SN_FORCE)
             ida_bytes.del_items(typ["VA"], 0, 4)
-            abi_typ = get_type_by_name("abi_Type")
             idaapi.apply_tinfo(typ["VA"], abi_typ, idaapi.TINFO_DEFINITE)
 
-    if iterable(hints["Interfaces"]):
-        for typ in hints["Interfaces"]:
-            print("Renaming %s to %s" % (hex(typ["VA"]), typ["Str"]))
-            idaapi.set_name(typ["VA"], typ["Str"], idaapi.SN_NOWARN | idaapi.SN_NOCHECK | ida_name.SN_FORCE)
+    for key, name in status.items("Applying runtime metadata", [
+            ("TabMeta", "runtime_pclntab"),
+            ("ModuleMeta", "runtime_firstmoduledata")]):
+        va = (hints.get(key) or {}).get("VA")
+        if va:
+            idaapi.set_name(va, name,
+                            idaapi.SN_NOWARN | idaapi.SN_NOCHECK | ida_name.SN_FORCE)
 
-            # IDA often thinks these are string pointers, lets undefine that, then set the type correctly
-            ida_bytes.del_items(typ["VA"], 0, 4)
-            abi_typ = get_type_by_name("abi_Type")
-            idaapi.apply_tinfo(typ["VA"], abi_typ, idaapi.TINFO_DEFINITE)
 
-    if hints["TabMeta"] is not None:
-        tabmeta = hints["TabMeta"]
-        va = tabmeta["VA"]
-        if va is not None and va != 0:
-            idaapi.set_name(va, "runtime_pclntab", idaapi.SN_NOWARN | idaapi.SN_NOCHECK | ida_name.SN_FORCE)
-
-    if hints["ModuleMeta"] is not None:
-        modmeta = hints["ModuleMeta"]
-        va = modmeta["VA"]
-        if va is not None and va != 0:
-            idaapi.set_name(va, "runtime_firstmoduledata", idaapi.SN_NOWARN | idaapi.SN_NOCHECK | ida_name.SN_FORCE)
+def main(json_file, headless=False):
+    status = IDAStatusHandler(headless=headless)
+    status.initialize()
+    try:
+        status.update_step("Loading JSON metadata")
+        with open(json_file, "r", encoding="utf-8") as rp:
+            hints = json.load(rp)
+        apply_hints(hints, status)
+        status.update_step("Script execution complete.")
+        print(f"Took: {datetime.now() - status.start_time}")
+    except ImportCancelled:
+        print("GoReSym import cancelled; completed changes remain in the database.")
+    finally:
+        status.shutdown()
 
 
 def getargs() -> str:
@@ -191,4 +242,4 @@ if __name__ == "__main__":
         json_path = ida_kernwin.ask_file(0, "*.json", "GoReSym output file")
     assert json_path is not None and os.path.isfile(json_path)
 
-    main(json_path)
+    main(json_path, headless=CLI_AVAILABLE and ida_kernwin.is_ida_library(None, 0, None))

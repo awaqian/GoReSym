@@ -263,10 +263,7 @@ func (e *Entry) PCLineTable(versionOverride string, knownPclntabVA uint64, known
 func (e *Entry) ModuleDataTable(pclntabVA uint64, runtimeVersion string, layoutVersion string, is64bit bool, littleendian bool) (secStart uint64, moduleData *ModuleData, err error) {
 	moduleData = &ModuleData{}
 	// Major version only, 1.15.5 -> 1.15
-	parts := strings.Split(runtimeVersion, ".")
-	if len(parts) >= 2 {
-		runtimeVersion = parts[0] + "." + parts[1]
-	}
+	runtimeVersion = runtimeMajorMinor(runtimeVersion)
 
 	var runtimeVersions []string
 	if runtimeVersion == "" || runtimeVersion == "unknown" {
@@ -274,8 +271,8 @@ func (e *Entry) ModuleDataTable(pclntabVA uint64, runtimeVersion string, layoutV
 			// Go 1.20 through 1.25 share the 1.20 moduledata layout.
 			// Go 1.26 introduced epclntab, shifting textsectmap and subsequent fields.
 			// Try 1.20 first to avoid false-positive minpc matches on older binaries,
-			// then fall back to 1.26.
-			runtimeVersions = []string{"1.20", "1.26"}
+			// then try the Go 1.26 and Go 1.27+ layouts.
+			runtimeVersions = []string{"1.20", "1.26", "1.27"}
 		} else {
 			runtimeVersions = []string{layoutVersion}
 		}
@@ -300,7 +297,7 @@ func (e *Entry) ModuleDataTable(pclntabVA uint64, runtimeVersion string, layoutV
 
 		for _, runtimeVersion := range runtimeVersions {
 			switch runtimeVersion {
-			case "1.26", "1.25", "1.24", "1.23", "1.22", "1.21", "1.20", "1.19", "1.18":
+			case "1.28", "1.27", "1.26", "1.25", "1.24", "1.23", "1.22", "1.21", "1.20", "1.19", "1.18":
 				// Parse moduledata using generic layout-based parser
 				mdIntermediate, err := parseModuleDataGeneric(moduleDataCandidate.Moduledata, runtimeVersion, layoutVersion, is64bit, littleendian)
 				if err != nil {
@@ -549,6 +546,10 @@ func (e *Entry) readRTypeName(runtimeVersion string, typeFlags tflag, namePtr ui
 	case "1.25":
 		fallthrough
 	case "1.26":
+		fallthrough
+	case "1.27":
+		fallthrough
+	case "1.28":
 		flag_raw, err := e.raw.read_memory(namePtr, 1)
 		if err != nil {
 			return "", "", fmt.Errorf("Failed to read name")
@@ -1169,6 +1170,10 @@ func (e *Entry) ParseType_impl(runtimeVersion string, moduleData *ModuleData, ty
 		case "1.25":
 			fallthrough
 		case "1.26":
+			fallthrough
+		case "1.27":
+			fallthrough
+		case "1.28":
 			var methodsStartAddr uint64 = typeAddress + uint64(_type.baseSize) + ptrSize
 			var methods GoSlice64 = GoSlice64{}
 			if is64bit {
@@ -1340,6 +1345,10 @@ func (e *Entry) ParseType_impl(runtimeVersion string, moduleData *ModuleData, ty
 		case "1.25":
 			fallthrough
 		case "1.26":
+			fallthrough
+		case "1.27":
+			fallthrough
+		case "1.28":
 			// type structType struct {
 			// 	rtype
 			// 	pkgPath name // pointer
@@ -1483,10 +1492,7 @@ func (e *Entry) ParseType_impl(runtimeVersion string, moduleData *ModuleData, ty
 
 func (e *Entry) ParseType(runtimeVersion string, moduleData *ModuleData, typeAddress uint64, is64bit bool, littleendian bool) (_type []Type, err error) {
 	// Major version only, 1.15.5 -> 1.15
-	parts := strings.Split(runtimeVersion, ".")
-	if len(parts) >= 2 {
-		runtimeVersion = parts[0] + "." + parts[1]
-	}
+	runtimeVersion = runtimeMajorMinor(runtimeVersion)
 
 	m := orderedmap.NewOrderedMap()
 
@@ -1507,16 +1513,16 @@ func (e *Entry) ParseType(runtimeVersion string, moduleData *ModuleData, typeAdd
 
 func (e *Entry) ParseTypeLinks(runtimeVersion string, moduleData *ModuleData, is64bit bool, littleendian bool) (types []Type, err error) {
 	// Major version only, 1.15.5 -> 1.15
-	parts := strings.Split(runtimeVersion, ".")
-	if len(parts) >= 2 {
-		runtimeVersion = parts[0] + "." + parts[1]
-	}
+	runtimeVersion = runtimeMajorMinor(runtimeVersion)
 
 	var ptrSize uint64 = 0
 	if is64bit {
 		ptrSize = 8
 	} else {
 		ptrSize = 4
+	}
+	if runtimeVersion == "1.27" || runtimeVersion == "1.28" {
+		return e.parseContiguousTypes(runtimeVersion, moduleData, is64bit, littleendian)
 	}
 
 	// Handle legacy layout first (1.5, 1.6). The typelinks is a pointer array
@@ -1562,9 +1568,9 @@ func (e *Entry) ParseTypeLinks(runtimeVersion string, moduleData *ModuleData, is
 
 func (e *Entry) ParseITabLinks(runtimeVersion string, moduleData *ModuleData, is64bit bool, littleendian bool) (types []Type, err error) {
 	// Major version only, 1.15.5 -> 1.15
-	parts := strings.Split(runtimeVersion, ".")
-	if len(parts) >= 2 {
-		runtimeVersion = parts[0] + "." + parts[1]
+	runtimeVersion = runtimeMajorMinor(runtimeVersion)
+	if runtimeVersion == "1.27" || runtimeVersion == "1.28" {
+		return e.parseContiguousITabs(runtimeVersion, moduleData, is64bit, littleendian)
 	}
 
 	var ptrSize uint64 = 0

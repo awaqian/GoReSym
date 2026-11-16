@@ -22,3 +22,5 @@ Dockerfile.test
 # Agent files
 .agent/
 .agents/
+__pycache__/
+agy/

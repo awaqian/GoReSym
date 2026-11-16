@@ -269,7 +269,7 @@ type elfExe struct {
 
 func (x *elfExe) ReadData(addr, size uint64) ([]byte, error) {
 	for _, prog := range x.f.Progs {
-		if prog.Vaddr <= addr && addr <= prog.Vaddr+prog.Filesz-1 {
+		if prog.Type == elf.PT_LOAD && prog.Filesz != 0 && prog.Vaddr <= addr && addr-prog.Vaddr < prog.Filesz {
 			n := prog.Vaddr + prog.Filesz - addr
 			if n > size {
 				n = size

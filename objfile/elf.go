@@ -27,12 +27,22 @@ func openElf(r io.ReaderAt) (rawFile, error) {
 	if err != nil {
 		return nil, err
 	}
+	image, err := elfRelocatedReader(r, f)
+	if err != nil {
+		return nil, err
+	}
+	if image != r {
+		f, err = elf.NewFile(image)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return &elfFile{f}, nil
 }
 
 func (f *elfFile) read_memory(VA uint64, size uint64) (data []byte, err error) {
 	for _, prog := range f.elf.Progs {
-		if prog.Vaddr <= VA && VA <= prog.Vaddr+prog.Filesz-1 {
+		if prog.Type == elf.PT_LOAD && prog.Filesz != 0 && prog.Vaddr <= VA && VA-prog.Vaddr < prog.Filesz {
 			n := prog.Vaddr + prog.Filesz - VA
 			if n > size {
 				n = size

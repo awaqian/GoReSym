@@ -32,6 +32,9 @@ message ModuleData {
     GoSlice itabLinks = 5 [json_name="ITablinks"];
     GoSlice legacyTypes = 6 [json_name="LegacyTypes"];
     uint64 textVa = 7 [json_name="TextVA"];
+    uint64 typeDescriptorLen = 8 [json_name="TypeDescriptorLen"];
+    uint64 itabOffset = 9 [json_name="ITabOffset"];
+    uint64 itabSize = 10 [json_name="ITabSize"];
 }
 
 message StringEntry {
