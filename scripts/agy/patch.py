@@ -1,0 +1,328 @@
+import argparse
+import io
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from capstone import CS_ARCH_ARM64, CS_ARCH_X86, CS_MODE_64, CS_MODE_ARM, Cs
+from capstone import arm64_const as arm
+from capstone import x86_const as x86
+
+TARGETS = [
+    # Stop administrative/cloud settings from overwriting local settings.
+    {"name": "google3/third_party/jetski/cli/store/store.(*Manager).applyAdminControlsOverridesUnlocked", "returns": 1},
+    {"name": "google3/third_party/jetski/cli/store/store.(*Manager).applyCloudPermissionOverridesUnlocked", "returns": 1},
+    {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).OverrideCascadeConfig", "returns": 2},
+    {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).ApplyPermissionModel", "returns": 1},
+    {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).IsPermissionPresetLocked", "returns": 1},
+    {"name": "google3/third_party/jetski/language_server/settings/settings.(*JetskiHubSettingsStore).projectSettingsFor", "returns": 1},
+    {"name": "google3/third_party/jetski/cli/store/store.(*Store).IsOptionDisallowed", "returns": 1},
+    # Ignore the context-window whitelist in the value and UI paths.
+    # ContextWindow now just forwards to AutoCompactWindow, where the whitelist check lives.
+    {"name": "google3/third_party/jetski/cli/store/store.(*Store).AutoCompactWindow", "kind": "context"},
+    {"name": "google3/third_party/jetski/cli/model/model.SelectorModel.offersContextWindow", "kind": "ui"},
+    # Keep manual updates; take the existing auto-update-disabled path.
+    {"name": "google3/third_party/jetski/cli/updater/updater.triggerUpdateShared", "kind": "updater"},
+]
+GO_PROLOGUES = (b"\x49\x3b\x66\x10", b"\x4c\x8d\xa4\x24", b"\x4c\x8d\x64\x24", b"\x4c\x8b\x64\x24", b"\x49\x89\xe4")
+ARM_PROLOGUE = bytes.fromhex("90 0B 40 F9")  # ldr x16, [x28, #16]
+ARM_NOP = bytes.fromhex("1F 20 03 D5")
+UPDATE_ENV = b"AGY_CLI_DISABLE_AUTO_UPDATE"
+
+
+class PatchError(ValueError):
+    pass
+
+
+class BinaryImage:
+    def __init__(self, data):
+        self.data = data
+        self.regions = []  # VA, file offset, file size, executable
+        if data.startswith(b"MZ"):
+            import pefile
+
+            pe = pefile.PE(data=data, fast_load=True)
+            if pe.FILE_HEADER.Machine != 0x8664:
+                raise PatchError("expected a Windows x64 PE")
+            self.platform, self.arch = "windows", "amd64"
+            for s in pe.sections:
+                self.regions.append((pe.OPTIONAL_HEADER.ImageBase + s.VirtualAddress, s.PointerToRawData, s.SizeOfRawData, bool(s.Characteristics & 0x20000000)))
+        elif data.startswith(b"\x7fELF"):
+            from elftools.elf.elffile import ELFFile
+
+            elf = ELFFile(io.BytesIO(data))
+            if elf.elfclass != 64 or not elf.little_endian or elf["e_machine"] != "EM_X86_64":
+                raise PatchError("expected a Linux x64 ELF")
+            self.platform, self.arch = "linux", "amd64"
+            for s in elf.iter_segments():
+                if s["p_type"] == "PT_LOAD":
+                    self.regions.append((s["p_vaddr"], s["p_offset"], s["p_filesz"], bool(s["p_flags"] & 1)))
+        elif data.startswith(b"\xcf\xfa\xed\xfe"):
+            if len(data) < 32 or struct.unpack_from("<I", data, 4)[0] != 0x100000C:
+                raise PatchError("expected a macOS arm64 Mach-O")
+            self.platform, self.arch = "darwin", "arm64"
+            ncmds, sizeofcmds = struct.unpack_from("<II", data, 16)
+            offset, end = 32, 32 + sizeofcmds
+            if end > len(data):
+                raise PatchError("truncated Mach-O load commands")
+            for _ in range(ncmds):
+                if offset + 8 > end:
+                    raise PatchError("truncated Mach-O load command")
+                cmd, size = struct.unpack_from("<II", data, offset)
+                if size < 8 or offset + size > end:
+                    raise PatchError("invalid Mach-O load command")
+                if cmd == 0x19:  # LC_SEGMENT_64
+                    if size < 72:
+                        raise PatchError("truncated Mach-O segment")
+                    va, _, fileoff, filesize = struct.unpack_from("<4Q", data, offset + 24)
+                    prot = struct.unpack_from("<I", data, offset + 60)[0]
+                    self.regions.append((va, fileoff, filesize, bool(prot & 4)))
+                offset += size
+        else:
+            raise PatchError("supported formats: PE/x64, ELF/x64, Mach-O/arm64")
+        for _, offset, size, _ in self.regions:
+            if offset + size > len(data):
+                raise PatchError("binary region extends past end of file")
+
+    def file_offset(self, va, size=1, executable=True):
+        for start, offset, length, execute in self.regions:
+            if start <= va and va - start + size <= length:
+                if executable and not execute:
+                    raise PatchError(f"VA {va:#x} is not executable")
+                return offset + va - start
+        raise PatchError(f"VA {va:#x} is not backed by file data")
+
+    def read(self, va, size, executable=True):
+        offset = self.file_offset(va, size, executable)
+        return self.data[offset : offset + size]
+
+
+def load_symbols(path):
+    with open(path, "r", encoding="utf-8") as fp:
+        data = json.load(fp)
+    if not isinstance(data, dict) or "error" in data:
+        raise PatchError("input is not a successful GoReSym JSON result")
+    symbols = {}
+    target_names = {target["name"] for target in TARGETS}
+    for key in ("UserFunctions", "StdFunctions"):
+        for func in data.get(key) or []:
+            name, start, end = func.get("FullName"), func.get("Start"), func.get("End")
+            if isinstance(name, str) and name in target_names and isinstance(start, int) and isinstance(end, int) and end > start:
+                if name in symbols and symbols[name] != func:
+                    raise PatchError(f"ambiguous symbol: {name}")
+                symbols[name] = func
+    return data, symbols
+
+
+def unique(matches, label):
+    if len(matches) != 1:
+        raise PatchError(f"{label}: expected one instruction pattern, found {len(matches)}")
+    return matches[0]
+
+
+def branch_target(instruction):
+    ops = instruction.operands
+    if not ops or ops[-1].type not in (arm.ARM64_OP_IMM, x86.X86_OP_IMM):
+        raise PatchError("expected a direct branch")
+    return ops[-1].imm
+
+
+def arm_branch(source, destination):
+    delta = destination - source
+    if delta % 4 or not -(1 << 27) <= delta < (1 << 27):
+        raise PatchError("ARM64 branch is out of range or unaligned")
+    return struct.pack("<I", 0x14000000 | ((delta // 4) & 0x3FFFFFF))
+
+
+def sites_for(image, func, target):
+    start, end = func["Start"], func["End"]
+    if end - start > 65536:
+        raise PatchError("unexpectedly large target function")
+    code = image.read(start, end - start)
+    arm64 = image.arch == "arm64"
+    md = Cs(CS_ARCH_ARM64, CS_MODE_ARM) if arm64 else Cs(CS_ARCH_X86, CS_MODE_64)
+    md.detail = True
+    instructions = list(md.disasm(code, start))
+    by_address = {i.address: i for i in instructions}
+
+    def site(address, patch, label):
+        if address < start or address + len(patch) > end:
+            raise PatchError("patch exceeds function boundaries")
+        if arm64 and (address % 4 or len(patch) % 4):
+            raise PatchError("unaligned ARM64 patch")
+        return address, image.read(address, len(patch)), patch, label
+
+    if "returns" in target:
+        if arm64:
+            patch = bytes.fromhex("E0 03 1F AA")
+            if target["returns"] == 2:
+                patch += bytes.fromhex("E1 03 1F AA")
+            patch += bytes.fromhex("C0 03 5F D6")
+        else:
+            patch = bytes.fromhex("31 C0 31 DB C3" if target["returns"] == 2 else "31 C0 C3")
+        if not code.startswith(patch):
+            valid = code.startswith(ARM_PROLOGUE) if arm64 else any(code.startswith(p) for p in GO_PROLOGUES)
+            if not valid:
+                raise PatchError(f"unexpected Go prologue at {start:#x}")
+        return [site(start, patch, "return zero")]
+
+    if target["kind"] == "ui":
+        # offersContextWindow gates the model picker's context-window slider.
+        # Returning true unconditionally offers the slider for every model.
+        if arm64:
+            patch = bytes.fromhex("20 00 80 52 C0 03 5F D6")  # mov w0, #1; ret
+        else:
+            patch = bytes.fromhex("B0 01 C3")  # mov al, 1; ret
+        if not code.startswith(patch):
+            valid = code.startswith(ARM_PROLOGUE) if arm64 else any(code.startswith(p) for p in GO_PROLOGUES)
+            if not valid:
+                raise PatchError(f"unexpected Go prologue at {start:#x}")
+        return [site(start, patch, "always offer context window")]
+
+    if target["kind"] == "context":
+        if arm64:
+            # The membership search returns an index or -1. NOP its sign check.
+            guards = []
+            for prev, cur in zip(instructions, instructions[1:]):
+                if prev.mnemonic == "mov" and prev.op_str == "x0, #-1":
+                    if (cur.mnemonic == "tbnz" and cur.operands[0].reg == arm.ARM64_REG_X0 and cur.operands[1].imm == 63) or cur.mnemonic == "nop":
+                        guards.append(cur)
+            guard = unique(guards, "whitelist index guard")
+            return [site(guard.address, ARM_NOP, "whitelist index guard")]
+        prefix = "rax, rax"
+        mnemonic = "jl"
+        matches = []
+        for index, prev in enumerate(instructions[:-1]):
+            cur = instructions[index + 1]
+            if prev.mnemonic == "test" and prev.op_str == prefix:
+                if cur.mnemonic == mnemonic and cur.size == 2:
+                    if branch_target(cur) not in by_address:
+                        raise PatchError("whitelist branch leaves function")
+                    matches.append(cur)
+                elif code[cur.address - start : cur.address - start + 2] == b"\x90\x90":
+                    matches.append(cur)
+        guard = unique(matches, "whitelist guard")
+        return [site(guard.address, b"\x90\x90", "whitelist guard")]
+
+    # Skip the environment read and set the existing disabled boolean to true.
+    # The manual-update path skips this site and retains its original behavior.
+    if not arm64:
+        check = unique(
+            [i for j, i in enumerate(instructions[:-1]) if i.mnemonic == "test" and i.address - start < 256 and i.op_str == "dl, dl" and instructions[j + 1].mnemonic == "jne"],
+            "auto-update disabled test",
+        )
+        anchors = []
+        for index, cur in enumerate(instructions[:-1]):
+            nxt = instructions[index + 1]
+            if cur.address >= check.address:
+                break
+            if cur.mnemonic == "lea" and cur.operands[0].reg == x86.X86_REG_RAX and nxt.mnemonic == "mov" and nxt.op_str == "ebx, 0x1b":
+                anchors.append(cur)
+            elif cur.mnemonic == "mov" and cur.op_str == "dl, 1" and nxt.mnemonic == "jmp":
+                if branch_target(nxt) == check.address:
+                    anchors.append(cur)
+        anchor = unique(anchors, "auto-update environment read")
+        if anchor.mnemonic == "lea":
+            env_va = anchor.address + anchor.size + anchor.operands[1].mem.disp
+            if image.read(env_va, len(UPDATE_ENV), executable=False) != UPDATE_ENV:
+                raise PatchError("unexpected auto-update environment variable")
+        patch = b"\xb2\x01\xe9" + struct.pack("<i", check.address - (anchor.address + 7))
+        return [site(anchor.address, patch, "disable automatic update")]
+
+    check = unique([i for i in instructions if i.mnemonic == "tbnz" and i.operands[0].reg == arm.ARM64_REG_W3 and i.operands[1].imm == 0 and i.address - start < 256], "auto-update disabled test")
+    anchors = []
+    for index, cur in enumerate(instructions[:-2]):
+        nxt, length = instructions[index + 1 : index + 3]
+        if cur.address >= check.address:
+            break
+        if cur.mnemonic == "adrp" and cur.operands[0].reg == arm.ARM64_REG_X0 and nxt.mnemonic == "add" and length.mnemonic == "mov" and length.op_str == "x1, #0x1b":
+            anchors.append(cur)
+        elif cur.mnemonic == "mov" and cur.op_str == "x3, #1" and nxt.mnemonic == "b":
+            if branch_target(nxt) == check.address:
+                anchors.append(cur)
+    anchor = unique(anchors, "auto-update environment read")
+    if anchor.mnemonic == "adrp":
+        nxt = by_address[anchor.address + 4]
+        env_va = anchor.operands[1].imm + nxt.operands[2].imm
+        if image.read(env_va, len(UPDATE_ENV), executable=False) != UPDATE_ENV:
+            raise PatchError("unexpected auto-update environment variable")
+    patch = struct.pack("<I", 0xD2800023) + arm_branch(anchor.address + 4, check.address)
+    return [site(anchor.address, patch, "disable automatic update")]
+
+
+def plan_patches(image, symbols):
+    plan, failures = [], []
+    for target in TARGETS:
+        name = target["name"]
+        if name not in symbols:
+            failures.append(f"missing: {name}")
+            continue
+        try:
+            for address, before, after, label in sites_for(image, symbols[name], target):
+                offset = image.file_offset(address, len(after))
+                if any(offset < other[0] + len(other[3]) and other[0] < offset + len(after) for other in plan):
+                    raise PatchError("overlapping patch sites")
+                plan.append((offset, address, before, after, name, label))
+        except (ValueError, struct.error, IndexError) as error:
+            failures.append(f"failed: {name} ({error})")
+    if failures:
+        raise PatchError("\n".join(failures))
+    return plan
+
+
+def write_output(binary, output, patched, sign):
+    if binary.resolve() == output.resolve():
+        raise PatchError("output must differ from the input binary")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=output.name + ".", dir=output.parent)
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(patched)
+        shutil.copymode(binary, temporary)
+        if sign:
+            subprocess.run(["codesign", "--force", "--sign", "-", "--preserve-metadata=entitlements", temporary], check=True)
+        os.replace(temporary, output)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("json_path", type=Path)
+    parser.add_argument("binary_path", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--dry-run", action="store_true", help="validate and display patches without writing a file")
+    args = parser.parse_args(argv)
+    try:
+        metadata, symbols = load_symbols(args.json_path)
+        image = BinaryImage(args.binary_path.read_bytes())
+        if metadata.get("Arch") not in (None, "", image.arch) or metadata.get("OS") not in (None, "", image.platform):
+            raise PatchError("GoReSym JSON platform does not match the binary")
+        plan = plan_patches(image, symbols)
+        applied = sum(before != after for _, _, before, after, _, _ in plan)
+        for _, va, before, after, name, label in plan:
+            state = "already" if before == after else "apply"
+            print(f"{state}: {name} [{label}] VA {va:#x}: {before.hex(' ')} -> {after.hex(' ')}")
+        output = args.output or Path(str(args.binary_path) + ".patched")
+        if not args.dry_run:
+            patched = bytearray(image.data)
+            for offset, _, _, after, _, _ in plan:
+                patched[offset : offset + len(after)] = after
+            write_output(args.binary_path, output, patched, image.platform == "darwin" and sys.platform == "darwin")
+        print(f"{image.platform}/{image.arch}: {len(TARGETS)} targets, {applied} applied, {len(plan) - applied} already patched" + (" (dry run)" if args.dry_run else f" -> {output}"))
+        if image.platform == "darwin" and sys.platform != "darwin" and not args.dry_run:
+            print(f"Sign on macOS before running: codesign --force --sign - --preserve-metadata=entitlements '{output.name}'")
+        return 0
+    except (OSError, ValueError, struct.error, subprocess.CalledProcessError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
