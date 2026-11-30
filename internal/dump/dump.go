@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sort"
 
+	"github.com/mandiant/GoReSym/internal/gosym"
 	"github.com/mandiant/GoReSym/internal/goversion"
 	"github.com/mandiant/GoReSym/internal/objfile"
 )
@@ -66,13 +68,19 @@ func File(path, versionOverride string) (*Result, error) {
 			}
 		}
 	}
+	var candidates []string
+	if result.Version != "" {
+		candidates = append(candidates, result.Version)
+	}
 	if result.Version == "" || result.OS == "" {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return nil, err
 		}
 		if result.Version == "" {
-			result.Version, _, _ = goversion.Parse(string(embeddedVersion.Find(data)))
+			candidates = embeddedVersions(data)
+			// Last resort: let Functions try every known moduledata layout.
+			candidates = append(candidates, "")
 		}
 		if result.OS == "" {
 			if match := runtimeOS.FindSubmatch(data); match != nil {
@@ -80,9 +88,16 @@ func File(path, versionOverride string) (*Result, error) {
 			}
 		}
 	}
-	table, err := f.Functions(result.Version)
-	if err != nil {
-		return nil, err
+	var table *gosym.Table
+	var lastErr error
+	for _, version := range candidates {
+		if table, lastErr = f.Functions(version); lastErr == nil {
+			result.Version = version
+			break
+		}
+	}
+	if table == nil {
+		return nil, lastErr
 	}
 	result.PclntabVersion = table.Go12line.Version.String()
 	for _, fn := range table.Funcs {
@@ -94,4 +109,30 @@ func File(path, versionOverride string) (*Result, error) {
 		}
 	}
 	return result, nil
+}
+
+// embeddedVersions returns the distinct Go versions found in the binary, newest
+// first. Buildinfo can be unreadable (for example on PIE ELF builds), and the
+// first embedded "go1.x" string is not necessarily the compiler version.
+func embeddedVersions(data []byte) []string {
+	type candidate struct {
+		version string
+		minor   int
+	}
+	seen := make(map[string]bool)
+	var found []candidate
+	for _, match := range embeddedVersion.FindAll(data, -1) {
+		version, minor, ok := goversion.Parse(string(match))
+		if !ok || seen[version] {
+			continue
+		}
+		seen[version] = true
+		found = append(found, candidate{version, minor})
+	}
+	sort.SliceStable(found, func(i, j int) bool { return found[i].minor > found[j].minor })
+	versions := make([]string, len(found))
+	for i, c := range found {
+		versions[i] = c.version
+	}
+	return versions
 }

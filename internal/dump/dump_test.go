@@ -79,6 +79,15 @@ func TestExecutableFormats(t *testing.T) {
 	}
 }
 
+func TestEmbeddedVersions(t *testing.T) {
+	data := []byte("prefix go1.26 middle go1.28 again go1.28 patch go1.9 suffix")
+	got := embeddedVersions(data)
+	want := []string{"1.28", "1.26", "1.9"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("embeddedVersions = %v, want %v", got, want)
+	}
+}
+
 func checkNativeSymbols(t *testing.T, path string, result *Result) {
 	t.Helper()
 	output, err := fixtureCommand("tool", "nm", path).CombinedOutput()

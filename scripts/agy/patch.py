@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from itertools import pairwise
 from pathlib import Path
 
 from capstone import CS_ARCH_ARM64, CS_ARCH_X86, CS_MODE_64, CS_MODE_ARM, Cs
@@ -18,12 +19,15 @@ TARGETS = [
     {"name": "google3/third_party/jetski/cli/store/store.(*Manager).applyAdminControlsOverridesUnlocked", "returns": 1},
     {"name": "google3/third_party/jetski/cli/store/store.(*Manager).applyCloudPermissionOverridesUnlocked", "returns": 1},
     {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).OverrideCascadeConfig", "returns": 2},
+    # 1.5.20 moved the implementation into WithSnapshot variants that callers use directly.
+    {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).OverrideCascadeConfigWithSnapshot", "returns": 2},
     {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).ApplyPermissionModel", "returns": 1},
+    {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).ApplyPermissionModelWithSnapshot", "returns": 4},
     {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).IsPermissionPresetLocked", "returns": 1},
     {"name": "google3/third_party/jetski/language_server/settings/settings.(*JetskiHubSettingsStore).projectSettingsFor", "returns": 1},
     {"name": "google3/third_party/jetski/cli/store/store.(*Store).IsOptionDisallowed", "returns": 1},
-    # Ignore the context-window whitelist in the value and UI paths.
-    # ContextWindow now just forwards to AutoCompactWindow, where the whitelist check lives.
+    # Ignore the auto-compact whitelist in the value and UI paths. ContextWindow just
+    # forwards to AutoCompactWindow; 1.5.20 gates the 512K window on Gemini API key auth.
     {"name": "google3/third_party/jetski/cli/store/store.(*Store).AutoCompactWindow", "kind": "context"},
     {"name": "google3/third_party/jetski/cli/model/model.SelectorModel.offersContextWindow", "kind": "ui"},
     # Keep manual updates; take the existing auto-update-disabled path.
@@ -35,7 +39,6 @@ TARGETS = [
 ]
 GO_PROLOGUES = (b"\x49\x3b\x66\x10", b"\x4c\x8d\xa4\x24", b"\x4c\x8d\x64\x24", b"\x4c\x8b\x64\x24", b"\x49\x89\xe4")
 ARM_PROLOGUE = bytes.fromhex("90 0B 40 F9")  # ldr x16, [x28, #16]
-ARM_NOP = bytes.fromhex("1F 20 03 D5")
 UPDATE_ENV = b"AGY_CLI_DISABLE_AUTO_UPDATE"
 
 
@@ -51,18 +54,20 @@ class BinaryImage:
             import pefile
 
             pe = pefile.PE(data=data, fast_load=True)
-            if pe.FILE_HEADER.Machine != 0x8664:
-                raise PatchError("expected a Windows x64 PE")
-            self.platform, self.arch = "windows", "amd64"
+            machines = {0x8664: "amd64", 0xAA64: "arm64"}
+            if pe.FILE_HEADER.Machine not in machines:
+                raise PatchError("expected a Windows x64 or arm64 PE")
+            self.platform, self.arch = "windows", machines[pe.FILE_HEADER.Machine]
             for s in pe.sections:
                 self.regions.append((pe.OPTIONAL_HEADER.ImageBase + s.VirtualAddress, s.PointerToRawData, s.SizeOfRawData, bool(s.Characteristics & 0x20000000)))
         elif data.startswith(b"\x7fELF"):
             from elftools.elf.elffile import ELFFile
 
             elf = ELFFile(io.BytesIO(data))
-            if elf.elfclass != 64 or not elf.little_endian or elf["e_machine"] != "EM_X86_64":
-                raise PatchError("expected a Linux x64 ELF")
-            self.platform, self.arch = "linux", "amd64"
+            machines = {"EM_X86_64": "amd64", "EM_AARCH64": "arm64"}
+            if elf.elfclass != 64 or not elf.little_endian or elf["e_machine"] not in machines:
+                raise PatchError("expected a Linux x64 or arm64 ELF")
+            self.platform, self.arch = "linux", machines[elf["e_machine"]]
             for s in elf.iter_segments():
                 if s["p_type"] == "PT_LOAD":
                     self.regions.append((s["p_vaddr"], s["p_offset"], s["p_filesz"], bool(s["p_flags"] & 1)))
@@ -88,7 +93,7 @@ class BinaryImage:
                     self.regions.append((va, fileoff, filesize, bool(prot & 4)))
                 offset += size
         else:
-            raise PatchError("supported formats: PE/x64, ELF/x64, Mach-O/arm64")
+            raise PatchError("supported formats: PE x64/arm64, ELF x64/arm64, Mach-O arm64")
         for _, offset, size, _ in self.regions:
             if offset + size > len(data):
                 raise PatchError("binary region extends past end of file")
@@ -162,13 +167,14 @@ def sites_for(image, func, target):
         return address, image.read(address, len(patch)), patch, label
 
     if "returns" in target:
+        returns = target["returns"]
+        if not 1 <= returns <= 4:
+            raise PatchError(f"unsupported return count: {returns}")
         if arm64:
-            patch = bytes.fromhex("E0 03 1F AA")
-            if target["returns"] == 2:
-                patch += bytes.fromhex("E1 03 1F AA")
+            patch = b"".join(bytes.fromhex(f"E{register} 03 1F AA") for register in range(returns))
             patch += bytes.fromhex("C0 03 5F D6")
         else:
-            patch = bytes.fromhex("31 C0 31 DB C3" if target["returns"] == 2 else "31 C0 C3")
+            patch = b"".join(bytes.fromhex(f"31 {register}") for register in ("C0", "DB", "C9", "FF")[:returns]) + b"\xc3"
         if not code.startswith(patch):
             valid = code.startswith(ARM_PROLOGUE) if arm64 else any(code.startswith(p) for p in GO_PROLOGUES)
             if not valid:
@@ -189,29 +195,62 @@ def sites_for(image, func, target):
         return [site(start, patch, "always offer context window")]
 
     if target["kind"] == "context":
+        # The whitelist index check and the auth check converge on the same block.
+        # Jump from that block straight to the model-capacity check, skipping the
+        # AuthMethod() == "gemini_api_key" comparison.
         if arm64:
-            # The membership search returns an index or -1. NOP its sign check.
-            guards = []
-            for prev, cur in zip(instructions, instructions[1:]):
-                if prev.mnemonic == "mov" and prev.op_str == "x0, #-1":
-                    if (cur.mnemonic == "tbnz" and cur.operands[0].reg == arm.ARM64_REG_X0 and cur.operands[1].imm == 63) or cur.mnemonic == "nop":
-                        guards.append(cur)
-            guard = unique(guards, "whitelist index guard")
-            return [site(guard.address, ARM_NOP, "whitelist index guard")]
-        prefix = "rax, rax"
-        mnemonic = "jl"
-        matches = []
-        for index, prev in enumerate(instructions[:-1]):
-            cur = instructions[index + 1]
-            if prev.mnemonic == "test" and prev.op_str == prefix:
-                if cur.mnemonic == mnemonic and cur.size == 2:
-                    if branch_target(cur) not in by_address:
-                        raise PatchError("whitelist branch leaves function")
-                    matches.append(cur)
-                elif code[cur.address - start : cur.address - start + 2] == b"\x90\x90":
-                    matches.append(cur)
-        guard = unique(matches, "whitelist guard")
-        return [site(guard.address, b"\x90\x90", "whitelist guard")]
+            guard = unique(
+                [
+                    cur
+                    for prev, cur in pairwise(instructions)
+                    if prev.mnemonic == "mov" and prev.op_str == "x0, #-1" and cur.mnemonic == "tbnz" and cur.operands[0].reg == arm.ARM64_REG_X0 and cur.operands[1].imm == 63
+                ],
+                "context window guard",
+            )
+            auth = unique(
+                [cur for cur in instructions if cur.mnemonic == "mov" and cur.operands[1].type == arm.ARM64_OP_IMM and cur.operands[1].imm == 0x6567],
+                "auth method comparison",
+            )
+            index = instructions.index(auth)
+            capacity = next((cur for cur in instructions[index + 1 :] if cur.mnemonic == "ldrsw"), None)
+            if capacity is None:
+                raise PatchError("unexpected context window capacity check")
+            following = instructions[instructions.index(capacity) + 1]
+            if following.mnemonic != "cmp" or following.operands[0].type != arm.ARM64_OP_REG or following.operands[1].type != arm.ARM64_OP_IMM or following.operands[1].imm != 0:
+                raise PatchError("unexpected context window capacity check")
+            gate = branch_target(guard)
+            head = by_address.get(gate)
+            if head is None or head.mnemonic != "ldr":
+                raise PatchError("unexpected context window auth gate")
+            return [site(gate, arm_branch(gate, capacity.address), "skip auth-method gate")]
+
+        guard = unique(
+            [cur for prev, cur in pairwise(instructions) if prev.mnemonic == "test" and prev.op_str == "rax, rax" and cur.mnemonic == "jl" and cur.size == 2],
+            "context window guard",
+        )
+        auth = unique(
+            [
+                cur
+                for cur in instructions
+                if cur.mnemonic == "movabs" and cur.operands[1].type == x86.X86_OP_IMM and cur.operands[1].imm == 0x615F696E696D6567  # "gemini_a"
+            ],
+            "auth method comparison",
+        )
+        index = instructions.index(auth)
+        capacity = next((cur for cur in instructions[index + 1 :] if cur.mnemonic not in ("nop", "cmp", "jne")), None)
+        if capacity is None or capacity.mnemonic != "mov" or capacity.operands[0].type != x86.X86_OP_REG or capacity.operands[1].type != x86.X86_OP_MEM:
+            raise PatchError("unexpected context window capacity check")
+        following = instructions[instructions.index(capacity) + 1]
+        if following.mnemonic != "test" or following.operands[0].type != x86.X86_OP_REG or following.operands[0].reg != capacity.operands[0].reg:
+            raise PatchError("unexpected context window capacity check")
+        gate = branch_target(guard)
+        head = by_address.get(gate)
+        if head is None or head.mnemonic != "mov" or head.size != 5:
+            raise PatchError("unexpected context window auth gate")
+        delta = capacity.address - (gate + 5)
+        if not -(1 << 31) <= delta < (1 << 31):
+            raise PatchError("context window jump is out of range")
+        return [site(gate, b"\xe9" + struct.pack("<i", delta), "skip auth-method gate")]
 
     # Skip the environment read and set the existing disabled boolean to true.
     # The manual-update path skips this site and retains its original behavior.
@@ -225,11 +264,10 @@ def sites_for(image, func, target):
             nxt = instructions[index + 1]
             if cur.address >= check.address:
                 break
-            if cur.mnemonic == "lea" and cur.operands[0].reg == x86.X86_REG_RAX and nxt.mnemonic == "mov" and nxt.op_str == "ebx, 0x1b":
+            environment_read = cur.mnemonic == "lea" and cur.operands[0].reg == x86.X86_REG_RAX and nxt.mnemonic == "mov" and nxt.op_str == "ebx, 0x1b"
+            disabled_store = cur.mnemonic == "mov" and cur.op_str == "dl, 1" and nxt.mnemonic == "jmp" and branch_target(nxt) == check.address
+            if environment_read or disabled_store:
                 anchors.append(cur)
-            elif cur.mnemonic == "mov" and cur.op_str == "dl, 1" and nxt.mnemonic == "jmp":
-                if branch_target(nxt) == check.address:
-                    anchors.append(cur)
         anchor = unique(anchors, "auto-update environment read")
         if anchor.mnemonic == "lea":
             env_va = anchor.address + anchor.size + anchor.operands[1].mem.disp
@@ -244,11 +282,10 @@ def sites_for(image, func, target):
         nxt, length = instructions[index + 1 : index + 3]
         if cur.address >= check.address:
             break
-        if cur.mnemonic == "adrp" and cur.operands[0].reg == arm.ARM64_REG_X0 and nxt.mnemonic == "add" and length.mnemonic == "mov" and length.op_str == "x1, #0x1b":
+        environment_read = cur.mnemonic == "adrp" and cur.operands[0].reg == arm.ARM64_REG_X0 and nxt.mnemonic == "add" and length.mnemonic == "mov" and length.op_str == "x1, #0x1b"
+        disabled_store = cur.mnemonic == "mov" and cur.op_str == "x3, #1" and nxt.mnemonic == "b" and branch_target(nxt) == check.address
+        if environment_read or disabled_store:
             anchors.append(cur)
-        elif cur.mnemonic == "mov" and cur.op_str == "x3, #1" and nxt.mnemonic == "b":
-            if branch_target(nxt) == check.address:
-                anchors.append(cur)
     anchor = unique(anchors, "auto-update environment read")
     if anchor.mnemonic == "adrp":
         nxt = by_address[anchor.address + 4]
@@ -319,7 +356,7 @@ def main(argv=None):
             for offset, _, _, after, _, _ in plan:
                 patched[offset : offset + len(after)] = after
             write_output(args.binary_path, output, patched, image.platform == "darwin" and sys.platform == "darwin")
-        print(f"{image.platform}/{image.arch}: {len(TARGETS)} targets, {applied} applied, {len(plan) - applied} already patched" + (" (dry run)" if args.dry_run else f" -> {output}"))
+        print(f"{image.platform}/{image.arch}: {len(plan)} targets, {applied} applied, {len(plan) - applied} already patched" + (" (dry run)" if args.dry_run else f" -> {output}"))
         if image.platform == "darwin" and sys.platform != "darwin" and not args.dry_run:
             print(f"Sign on macOS before running: codesign --force --sign - --preserve-metadata=entitlements '{output.name}'")
         return 0
