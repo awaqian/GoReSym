@@ -19,7 +19,7 @@ TARGETS = [
     {"name": "google3/third_party/jetski/cli/store/store.(*Manager).applyAdminControlsOverridesUnlocked", "returns": 1},
     {"name": "google3/third_party/jetski/cli/store/store.(*Manager).applyCloudPermissionOverridesUnlocked", "returns": 1},
     {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).OverrideCascadeConfig", "returns": 2},
-    # 1.5.20 moved the implementation into WithSnapshot variants that callers use directly.
+    # 1.5.21 callers use the WithSnapshot variants directly.
     {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).OverrideCascadeConfigWithSnapshot", "returns": 2},
     {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).ApplyPermissionModel", "returns": 1},
     {"name": "google3/third_party/jetski/admin_controls/admincontrols.(*Manager).ApplyPermissionModelWithSnapshot", "returns": 4},
@@ -27,7 +27,7 @@ TARGETS = [
     {"name": "google3/third_party/jetski/language_server/settings/settings.(*JetskiHubSettingsStore).projectSettingsFor", "returns": 1},
     {"name": "google3/third_party/jetski/cli/store/store.(*Store).IsOptionDisallowed", "returns": 1},
     # Ignore the auto-compact whitelist in the value and UI paths. ContextWindow just
-    # forwards to AutoCompactWindow; 1.5.20 gates the 512K window on Gemini API key auth.
+    # forwards to AutoCompactWindow; 1.5.21 gates the 512K window on Gemini API key auth.
     {"name": "google3/third_party/jetski/cli/store/store.(*Store).AutoCompactWindow", "kind": "context"},
     {"name": "google3/third_party/jetski/cli/model/model.SelectorModel.offersContextWindow", "kind": "ui"},
     # Keep manual updates; take the existing auto-update-disabled path.
@@ -220,9 +220,14 @@ def sites_for(image, func, target):
                 raise PatchError("unexpected context window capacity check")
             gate = branch_target(guard)
             head = by_address.get(gate)
-            if head is None or head.mnemonic != "ldr":
+            if head is None:
                 raise PatchError("unexpected context window auth gate")
-            return [site(gate, arm_branch(gate, capacity.address), "skip auth-method gate")]
+            patch = arm_branch(gate, capacity.address)
+            if head.mnemonic == "b" and branch_target(head) == capacity.address:
+                return [site(gate, patch, "skip auth-method gate")]
+            if head.mnemonic != "ldr":
+                raise PatchError("unexpected context window auth gate")
+            return [site(gate, patch, "skip auth-method gate")]
 
         guard = unique(
             [cur for prev, cur in pairwise(instructions) if prev.mnemonic == "test" and prev.op_str == "rax, rax" and cur.mnemonic == "jl" and cur.size == 2],
@@ -244,13 +249,18 @@ def sites_for(image, func, target):
         if following.mnemonic != "test" or following.operands[0].type != x86.X86_OP_REG or following.operands[0].reg != capacity.operands[0].reg:
             raise PatchError("unexpected context window capacity check")
         gate = branch_target(guard)
-        head = by_address.get(gate)
-        if head is None or head.mnemonic != "mov" or head.size != 5:
-            raise PatchError("unexpected context window auth gate")
         delta = capacity.address - (gate + 5)
         if not -(1 << 31) <= delta < (1 << 31):
             raise PatchError("context window jump is out of range")
-        return [site(gate, b"\xe9" + struct.pack("<i", delta), "skip auth-method gate")]
+        head = by_address.get(gate)
+        if head is None:
+            raise PatchError("unexpected context window auth gate")
+        patch = b"\xe9" + struct.pack("<i", delta)
+        if head.mnemonic == "jmp" and head.size == 5 and branch_target(head) == capacity.address:
+            return [site(gate, patch, "skip auth-method gate")]
+        if head.mnemonic != "mov" or head.size != 5:
+            raise PatchError("unexpected context window auth gate")
+        return [site(gate, patch, "skip auth-method gate")]
 
     # Skip the environment read and set the existing disabled boolean to true.
     # The manual-update path skips this site and retains its original behavior.
