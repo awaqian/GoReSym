@@ -4,7 +4,7 @@ This directory contains `patch.py` for patching Antigravity CLI (`agy`) using Go
 
 ## 1. Binary Patcher (`patch.py`)
 
-`patch.py` uses GoReSym JSON symbol output (`UserFunctions` and `StdFunctions`) plus Capstone disassembly to locate and patch 14 validated targets across PE (`windows/amd64`, `windows/arm64`), ELF (`linux/amd64`, `linux/arm64`), and Mach-O (`darwin/arm64`).
+`patch.py` uses GoReSym JSON symbol output (`UserFunctions` and `StdFunctions`) plus Capstone disassembly to locate and patch 15 cross-platform targets (14 original + 256K checkpoint cap) across PE (`windows/amd64`, `windows/arm64`), ELF (`linux/amd64`, `linux/arm64`), and Mach-O (`darwin/arm64`), plus x86-64 Orchestrator role unlock (`--no-orchestrator`), embedded renderer ZIP `ROLE_FILTER` (`--no-renderer`), and opt-in Linux x86-64 CLI storage isolation (`--isolate-storage`).
 
 > **Important:** Always run `patch.py` against the **original unpatched** `agy` binary and its matching GoReSym JSON file. Never overwrite a running binary in place without keeping a backup of the original.
 
@@ -19,18 +19,29 @@ scripts/agy/.venv/bin/python scripts/agy/patch.py --dry-run agy.json /path/to/ag
 
 # 3. Write patched binary to a separate output path
 scripts/agy/.venv/bin/python scripts/agy/patch.py agy.json /path/to/agy.orig --output /path/to/agy.patched
+
+# Optional: skip embedded renderer ZIP patch, or opt-in Linux x86-64 CLI storage isolation
+scripts/agy/.venv/bin/python scripts/agy/patch.py --no-renderer --dry-run agy.json /path/to/agy.orig
+scripts/agy/.venv/bin/python scripts/agy/patch.py --isolate-storage --dry-run agy.json /path/to/agy.orig
 ```
 
-### Validated Targets (14 Targets, `agy 1.5.21` & `1.5.22`)
+### Validated Targets (18 Logical Targets / 22 Default Hunks, `agy 1.5.21` & `1.5.22`)
 
-All 14 targets apply cleanly (`14/14`) to original unpatched `linux/amd64` binaries for both `agy 1.5.21` and `agy 1.5.22`:
+All default targets apply cleanly (`22/22` hunks; `20/20` on re-run idempotency) to original unpatched `linux/amd64` binaries for both `agy 1.5.21` and `agy 1.5.22`:
 
 - **Admin/cloud overrides & project settings (9 targets):** `applyAdminControlsOverridesUnlocked`, `applyCloudPermissionOverridesUnlocked`, `OverrideCascadeConfig`, `OverrideCascadeConfigWithSnapshot`, `ApplyPermissionModel`, `ApplyPermissionModelWithSnapshot`, `IsPermissionPresetLocked`, `projectSettingsFor`, `IsOptionDisallowed`.
-- **Context window & UI unlock (2 targets):**
-  - `store.(*Store).AutoCompactWindow`: bypasses the auth-method (`"gemini_api_key"`) and whitelist gate (`VA 0xb337ac5` on `1.5.21` `linux/amd64`).
-  - `model.SelectorModel.offersContextWindow`: returns `true` unconditionally (`VA 0xb5fd780: 49 89 e4 -> b0 01 c3`) so `/model` offers the Context selector (`Default` / `256K` / `512K` / `900K`) for all models.
+- **Context window, checkpoint cap & UI unlock (3 targets):**
+  - `store.(*Store).AutoCompactWindow`: bypasses the auth-method (`"gemini_api_key"`) and whitelist gate (`VA 0xb337ac5` on `1.5.21`, `VA 0xb4b16e5` on `1.5.22`).
+  - `model.SelectorModel.offersContextWindow`: returns `true` unconditionally (`VA 0xb5fd780` on `1.5.21`, `VA 0xb775520` on `1.5.22`) so `/model` offers the Context selector (`Default` / `256K` / `512K` / `900K`) for all models.
+  - `utils.GetCheckpointConfig` *(from `agy-lab`)*: removes the `256,000`-token `cmovb`/`csel` clamp (`VA 0x8e9900d` on `1.5.21`, `VA 0x8f8180d` on `1.5.22`) so Google-provider compaction follows `MaxInputTokens - max(maxOutputTokens, 40000)`.
+- **Orchestrator role unlock & embedded renderer (`linux/amd64`, 3 targets / 6 hunks):**
+  - `store.(*Store).Orchestrator`: flips the `"enable-orchestrator-model-selection"` check result to enabled while preserving the non-nil client guard (`VA 0xb378b09` on `1.5.21`, `VA 0xb4f2809` on `1.5.22`).
+  - `store.newOrchestratorRole`: skips the outer allowed-slug loop, bypasses the `allowedSlug` `memequal` gate while keeping `eligibleOrchestratorCandidate`, and exits cleanly after one pass (3 hunks on `1.5.21` & `1.5.22`).
+  - Embedded renderer `main.js` (`PK\x03\x04` ZIP entry, 548 entries total; opt-out via `--no-renderer`): removes the `&&d.has(f.modelId.replace(...,""))` `ROLE_FILTER` in the bundled webview UI and updates CRC32/compressed size in place.
 - **Auto-update disable (1 target):** `updater.triggerUpdateShared` takes the existing disabled path without reading `AGY_CLI_DISABLE_AUTO_UPDATE`.
 - **Command assessor & custom-agent trajectory (2 targets):** `CommandAssessorEnabled`, `isCustomAgentTrajectory`.
+- **Opt-in CLI credential & fallback storage isolation (`--isolate-storage`, `linux/amd64`, +15 hunks -> 37 total):**
+  - Dynamically locates a verified all-zero inter-section cave in `PT_LOAD[0]` (`google_malloc`..`.text`), writes isolated literals (`agy-lab-cli`, `.agy-cli`, `agy-lab-cli.plugins`, customizable via `--storage-names` keeping byte lengths `11,8,19`), rewrites all 11 verified RIP-relative `LEA` sites (including `NewServerBackend`/`cliTokenStorage` credential namespaces and `authstore.geminiAPIKeyFallbackPath`), bumps fallback length immediates `7 -> 8` in `DefaultKeyringMarkerPath`/`NewFileTokenStorage`, and updates the `.rela.dyn` `R_X86_64_RELATIVE` `r_addend` for `authstore.keychainStore`. Pair with `JETSKI_APP_DATA_DIR` and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` when running an isolated profile.
 
 ## 2. Audit vs `antigravity-context-viewer` (`agy 1.5.21` `linux/amd64`)
 
@@ -48,14 +59,7 @@ An audit of `agy-1.5.21.orig` (`linux/amd64`) against `antigravity-context-viewe
 
 ## 3. Audit vs `Fanch-hui/agy-lab` (`agy 1.5.21` & `1.5.22` `linux/amd64`)
 
-An audit of `agy-1.5.21.orig` and `agy-1.5.22.orig` (`linux/amd64`) against `Fanch-hui/agy-lab` (MIT, commit `c935d28863304d93ded07459263477c57fdd2a0e`, targeting desktop `2.35.1`–`2.37.0` and CLI `1.5.16`) confirmed `scripts/agy/patch.py` needs **no** new binary targets:
-
-1. **`utils.GetCheckpointConfig` 256K cap (`scripts/bundle_context.py`) intentionally NOT added to default `patch.py`:**
-   - The exact 21-byte x86-64 fallback cap sequence (`8b54244c 81fa00e80300 be00e80300 0f42f2 89742450`, `cmovb esi, edx` -> `mov esi, edx; nop`) exists in `google3/third_party/jetski/cortex/utils/utils.GetCheckpointConfig` (`1.5.21` at `0x8e98ffe` / `cmovb` `0x8e9900d`; `1.5.22` at `0x8f817fe` / `cmovb` `0x8f8180d`).
-   - Disassembly of `(*ServerBackend).buildCascadeConfigInternal` (`0xa3973a9..0xa39743a`) and `config.resolveDefaultCheckpointConfig` (`0x8f13239..0x8f13261`) confirms explicit `/model` Context choices (`256K` / `512K` / `900K`, unlocked by `patch.py` targets #10–#11) and `AGY_CLI_AUTO_COMPACT_OVERRIDE` already override `CheckpointConfig.MaxInputTokens` via `MergeConfigsDedup`. Lifting the 256K fallback cap without `agy-lab`'s local proxy bounding `maxTokens` would push `Default` auto-compaction on 1M native Google models to `~934K–960K`, risking excessive long-context quota consumption.
-2. **CLI credential isolation (`scripts/bundle_cli*.py`) rejected:** Tied to `agy 1.5.16` SHA-256 and hardcoded RVAs (`cave_rva 0xB191400`, 16 LEA + 2 length patches). Broken by version drift in `1.5.21`/`1.5.22` (`authstore.pluginKeychain.*` was refactored into `keychainStore.*` / `overflowStore.*` / `geminiAPIKeyStore.*`, and `PT_LOAD[0]` grew to `0xbf233c0` / `0xc0a2550`), and only needed when running an isolated fork profile.
-3. **Embedded renderer `main.js` role filter (`scripts/renderer_patch.py`) & `plugins/agy-context-speed.lab.patch` rejected:** `agy-context-speed.lab.patch` (109 KB) is a unified diff for 12 JS/HTML/CSS files in the external Electron sidecar `Fanch-hui/agy-context-speed` (`58ea9dd`), not a binary patch. Repacking the 4 MB zlib-compressed `main.js` webview bundle inside the Go binary is brittle and unnecessary for the Go TUI CLI.
-4. **Standalone Lab runtime features outside GoReSym CLI patcher scope:** Third-party OpenAI-compatible proxy (`cli-launcher`/`cli-runtime`/`provider*`/`native-route`/`responses`/`model-discovery`), Orchestrator cloud proxy (`orchestrator-roles.cjs`), CLI request inventory (`cli-requests*`), prompt-stability (`prompt-stability`), ChatGPT sign-in (`siwc*`), Google/ChatGPT multi-account switcher (`google-*`, `ls-restart`), desktop history-sync, SSH/WSL remote builds, and Chinese UI (`zh.cjs`) are standalone runtime/desktop tools rather than binary patches.
+An empirical Round 2 & Round 3 audit of `agy-1.5.21.orig` and `agy-1.5.22.orig` (`linux/amd64`) against `Fanch-hui/agy-lab` (MIT, commit `c935d28863304d93ded07459263477c57fdd2a0e`, targeting desktop `2.35.1`–`2.37.0` and CLI `1.5.16`) integrated **4 binary/renderer targets directly into `patch.py`** (`utils.GetCheckpointConfig` 256K cap lift, `(*Store).Orchestrator` + `newOrchestratorRole` role unlock, embedded renderer `main.js` `ROLE_FILTER`, and opt-in `--isolate-storage`) alongside `export_cli_errors.py`. The remaining 11 `agy-lab` features (`agy-context-speed.lab.patch`, desktop error-export UI, third-party OpenAI proxy/wire translation, prompt-stability, CLI request inventory, ChatGPT SIWC, Google multi-account switcher, desktop symlink history-sync, Electron SSH/WSL, external LS restart, and `antigravity-zh` localization) cannot be integrated into `agy 1.5.22` without an external Node proxy or Electron desktop host.
 
 ## 4. Post-Compact Rehydration Companion Hook (`rehydrate_after_compact.py`)
 
