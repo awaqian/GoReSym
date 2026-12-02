@@ -20,9 +20,10 @@ scripts/agy/.venv/bin/python scripts/agy/patch.py --dry-run agy.json /path/to/ag
 # 3. Write patched binary to a separate output path
 scripts/agy/.venv/bin/python scripts/agy/patch.py agy.json /path/to/agy.orig --output /path/to/agy.patched
 
-# Optional: skip embedded renderer ZIP patch, or opt-in Linux x86-64 CLI storage isolation
+# Optional: skip embedded renderer ZIP patch, opt-in Linux x86-64 storage isolation, or build Go agylab companion
 scripts/agy/.venv/bin/python scripts/agy/patch.py --no-renderer --dry-run agy.json /path/to/agy.orig
 scripts/agy/.venv/bin/python scripts/agy/patch.py --isolate-storage --dry-run agy.json /path/to/agy.orig
+scripts/agy/.venv/bin/python scripts/agy/patch.py --with-agylab --isolate-storage agy.json /path/to/agy.orig --output /path/to/agy.patched
 ```
 
 ### Validated Targets (18 Logical Targets / 22 Default Hunks, `agy 1.5.21` & `1.5.22`)
@@ -57,9 +58,23 @@ An audit of `agy-1.5.21.orig` (`linux/amd64`) against `antigravity-context-viewe
    - In `1.5.21` `linux/amd64`, `store.AutoCompactOverride` (`0xb336b80..0xb336d40`) calls `store.AutoCompactOverrideSpec` (`0xb336b40..0xb336b80`), which explicitly loads `"AGY_CLI_AUTO_COMPACT_OVERRIDE"` (`VA 0x6a147b7`, len `0x1d`) and calls `os.Getenv` (`0x78731a0`) followed by `strings.TrimSpace` (`0x78a53a0`).
    - `store.(*Store).AutoCompactWindow` calls `store.AutoCompactOverride` at `0xb3379c1` before the whitelist check and returns early if non-empty. Therefore, no `x86-64` trampoline patch is needed or added to `patch.py`.
 
-## 3. Audit vs `Fanch-hui/agy-lab` (`agy 1.5.21` & `1.5.22` `linux/amd64`)
+## 3. Audit & Go Rebuild vs `Fanch-hui/agy-lab` (`agy 1.5.21` & `1.5.22` `linux/amd64`)
 
-An empirical Round 2 & Round 3 audit of `agy-1.5.21.orig` and `agy-1.5.22.orig` (`linux/amd64`) against `Fanch-hui/agy-lab` (MIT, commit `c935d28863304d93ded07459263477c57fdd2a0e`, targeting desktop `2.35.1`–`2.37.0` and CLI `1.5.16`) integrated **4 binary/renderer targets directly into `patch.py`** (`utils.GetCheckpointConfig` 256K cap lift, `(*Store).Orchestrator` + `newOrchestratorRole` role unlock, embedded renderer `main.js` `ROLE_FILTER`, and opt-in `--isolate-storage`) alongside `export_cli_errors.py`. The remaining 11 `agy-lab` features (`agy-context-speed.lab.patch`, desktop error-export UI, third-party OpenAI proxy/wire translation, prompt-stability, CLI request inventory, ChatGPT SIWC, Google multi-account switcher, desktop symlink history-sync, Electron SSH/WSL, external LS restart, and `antigravity-zh` localization) cannot be integrated into `agy 1.5.22` without an external Node proxy or Electron desktop host.
+An empirical Round 2 & Round 3 audit of `agy-1.5.21.orig` and `agy-1.5.22.orig` (`linux/amd64`) against `Fanch-hui/agy-lab` (MIT, commit `c935d28863304d93ded07459263477c57fdd2a0e`, targeting desktop `2.35.1`–`2.37.0` and CLI `1.5.16`) integrated **4 binary/renderer targets directly into `patch.py`** (`utils.GetCheckpointConfig` 256K cap lift, `(*Store).Orchestrator` + `newOrchestratorRole` role unlock, embedded renderer `main.js` `ROLE_FILTER`, and opt-in `--isolate-storage`) alongside `export_cli_errors.py`.
+
+In Round 4, the remaining **11 `agy-lab` features** were rebuilt in pure Go (`cmd/agylab` + `internal/agylab/...`, MIT-licensed, Go stdlib only — no Node.js or Electron required) and linked directly into `patch.py` via `--with-agylab` (which compiles `./cmd/agylab` for the target `GOOS`/`GOARCH` and writes `agylab-install.json` with `0600` permissions next to the patched binary):
+
+- **`contextspeed` (`agylab statusline`, `agylab monitor`):** Reads `StatusLineData` stdin + read-only SQLite/protobuf (`conversation_summaries.db`, `conversations/<cid>.db`) and `transcript.jsonl` to report context usage/ceiling, sliding-window decode TPS, median TTFT, cache-hit ratio, per-model metrics, and 5h/weekly quota windows; `--install` configures `"statusLine"` in `settings.json`.
+- **`errors` (`agylab errors`):** Read-only SQLite + protobuf `CortexStepMetadata`/`CortexErrorDetails` extractor with `0600` redacted 7-day history (`model-errors.json`).
+- **`wire` + `proxy` (`agylab init|mode|models|discover|serve`, `agylab [--model ...]`):** Local Gemini-REST-to-OpenAI (`chat` & `responses` + `SignatureStore`) runtime and `CloudProxy` fronting `daily-cloudcode-pa.googleapis.com` with placeholder slot injection and AICode experiment flag overrides.
+- **`stability` (`agylab stability`):** Append-only `native-tool-catalog.json` (`0600`, file-locked, 14-day TTL), `PromptHistory` prefix freezing, and `PrefixShape` SHA-256 diagnostics.
+- **`inventory` (`agylab requests`):** Structural request sampler (`MAX_DEPTH=24`, sensitive key tainting, no HTTP headers) and bounded `external-calls.jsonl` snapshots (10-run retention).
+- **`siwc` (`agylab chatgpt`):** OIDC PKCE `S256` sign-in against `auth.openai.com`, `RS256` JWKS verification, AES-256-GCM encrypted token storage (`0600`), single-flight refresh, and revocation.
+- **`accounts` (`agylab accounts`):** AES-256-GCM multi-account manager dedicated to `--isolate-storage` (`agy-lab-cli` / `.agy-cli`); complements `~/.local/bin/aswap` without touching `~/.gemini/antigravity-cli`, and coordinates atomic `switch` via `supervisor` when active.
+- **`sync` (`agylab sync`):** Symlink `shared`/`separate` modes (`GEMINI.md`, `skills`, `config/skills`, 5 history dirs + `config/projects`, excluding `conversation_summaries.db`) plus safe non-destructive bidirectional `merge` with timestamped backups and project name collision resolution.
+- **`remote` (`agylab ssh`, `agylab wsl`):** `ssh -G` parser, encrypted `ssh-forwards.json` (`0600`), `ProxyGate` (`127.0.0.1:0`, Basic `lab:<token>` + one-time probe), `ssh -R` stdin credential bootstrap, and WSL path/distro/loopback helpers.
+- **`supervisor` (`agylab supervisor`, `agylab health`, `agylab restart`):** Single-flight process supervisor with Unix control socket (`supervisor.sock`, `0600`), `SIGTERM` -> 5s `SIGKILL` escalation, pre-restart atomic hooks, and `--continue`/arg-preserving respawn for in-process `agy 1.5.22` LS restarts.
+- **`zh` (`agylab lang [zh|en]`, `--lang zh`, `--zh-dict`):** Built-in MIT Simplified Chinese CLI/TUI dictionary + external `antigravity-zh` JSON loader, ANSI CSI/OSC-preserving `TranslateWriter`, and automatic `--output-format json|stream-json` bypass.
 
 ## 4. Post-Compact Rehydration Companion Hook (`rehydrate_after_compact.py`)
 
@@ -136,7 +151,7 @@ Options: `--profile DIR` (or `AGY_CLI_PROFILE_DIR`), `--days N` (default `7`), `
 
 ## 6. Scope & Attribution
 
-- **Intentionally excluded:** Desktop Electron meter/dashboard/quota UI, `language_server` desktop/SSH/WSL isolation, third-party OpenAI/ChatGPT/Google multi-account proxy runtime, and `antigravity-zh` localization are separate tools outside the CLI GoReSym scope.
+- **Go companion (`cmd/agylab` + `internal/agylab`):** Built and linked optionally via `patch.py --with-agylab`. All credentials/state files (`chatgpt-siwc*.json`, `google-accounts.json`, `ssh-forwards.json`, `model-errors.json`, `native-tool-catalog.json`, `cloud-request-inventory.json`, `agylab-install.json`) use `0600` permissions (AES-256-GCM sealed where secrets are stored) and never modify standard `~/.gemini/antigravity-cli` auth unless explicitly targeted by `agylab sync`.
 - **Attribution:**
   - `rehydrate_after_compact.py` is ported under the **MIT License** from `antigravity-context-viewer` v0.9.3 (originally inspired by the community design at `https://agy-rehydrate.pages.dev/`).
-  - `export_cli_errors.py` is ported under the **MIT License** from `Fanch-hui/agy-lab` (commit `c935d28863304d93ded07459263477c57fdd2a0e`).
+  - `export_cli_errors.py` and the pure-Go `cmd/agylab` / `internal/agylab` rebuild are ported/rebuilt under the **MIT License** from `Fanch-hui/agy-lab` (commit `c935d28863304d93ded07459263477c57fdd2a0e`) and `Fanch-hui/antigravity-zh`.

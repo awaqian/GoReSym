@@ -803,6 +803,57 @@ def write_output(binary, output, patched, sign):
             os.unlink(temporary)
 
 
+def write_atomic_json(path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+    fd, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(data)
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def build_agylab_companion(image, patched_output, agylab_output, isolate_storage, storage_names, dry_run, state_dir=None):
+    repo_root = Path(__file__).resolve().parents[2]
+    if not (repo_root / "cmd" / "agylab" / "main.go").is_file():
+        raise PatchError(f"cmd/agylab/main.go not found under {repo_root}")
+    go_bin = shutil.which("go")
+    if not go_bin:
+        raise PatchError("go toolchain not found on PATH for --with-agylab")
+    bin_name = "agylab.exe" if image.platform == "windows" else "agylab"
+    agylab_bin = agylab_output or (patched_output.parent / bin_name)
+    meta_path = agylab_bin.parent / "agylab-install.json"
+    storage_list = [p.strip() for p in storage_names.split(",")] if isolate_storage else []
+    meta = {
+        "binary": str(patched_output.resolve()),
+        "googleLogin": True,
+        "isolateStorage": bool(isolate_storage),
+        "storageNames": storage_list,
+        "agylabPath": str(agylab_bin.resolve()),
+    }
+    if dry_run:
+        print(f"agylab: would build {image.platform}/{image.arch} companion -> {agylab_bin}")
+        print(f"agylab: would write install metadata -> {meta_path}")
+        if state_dir is not None:
+            print(f"agylab: would write install metadata -> {state_dir / 'agylab-install.json'}")
+        return agylab_bin
+    agylab_bin.parent.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["GOOS"] = image.platform
+    env["GOARCH"] = image.arch
+    subprocess.run([go_bin, "build", "-o", str(agylab_bin.resolve()), "./cmd/agylab"], cwd=str(repo_root), env=env, check=True)
+    write_atomic_json(meta_path, meta)
+    if state_dir is not None:
+        write_atomic_json(state_dir / "agylab-install.json", meta)
+    print(f"agylab: built {agylab_bin} and wrote {meta_path}")
+    print(f"agylab: run '{agylab_bin} --help' (or '{agylab_bin} init', '{agylab_bin} statusline --install', '{agylab_bin} supervisor')")
+    return agylab_bin
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("json_path", type=Path)
@@ -817,6 +868,9 @@ def main(argv=None):
         default="agy-lab-cli,.agy-cli,agy-lab-cli.plugins",
         help="comma-separated account(11),fallback(8),plugin(19) names for --isolate-storage",
     )
+    parser.add_argument("--with-agylab", action="store_true", help="build Go agylab companion binary and write agylab-install.json")
+    parser.add_argument("--agylab-output", type=Path, help="output path for agylab binary (defaults next to patched binary)")
+    parser.add_argument("--agylab-state-dir", type=Path, help="optional state dir to also receive agylab-install.json")
     args = parser.parse_args(argv)
     try:
         extra_names = ()
@@ -851,6 +905,16 @@ def main(argv=None):
                 patched[offset : offset + len(after)] = after
             write_output(args.binary_path, output, patched, image.platform == "darwin" and sys.platform == "darwin")
         print(f"{image.platform}/{image.arch}: {len(plan)} targets, {applied} applied, {len(plan) - applied} already patched" + (" (dry run)" if args.dry_run else f" -> {output}"))
+        if args.with_agylab:
+            build_agylab_companion(
+                image,
+                output,
+                args.agylab_output,
+                args.isolate_storage,
+                args.storage_names,
+                args.dry_run,
+                state_dir=args.agylab_state_dir,
+            )
         if image.platform == "darwin" and sys.platform != "darwin" and not args.dry_run:
             print(f"Sign on macOS before running: codesign --force --sign - --preserve-metadata=entitlements '{output.name}'")
         return 0
